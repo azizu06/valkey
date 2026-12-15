@@ -510,6 +510,53 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         }
         assert_equal [s rdb_last_bgsave_status] ok
     }
+
+    # DB 0 must stay larger than the forkless queue (10000), with the saver
+    # held on the first key. Otherwise the feeder scans DB 1 before these
+    # keys exist and both EXISTS checks pass without covering the bug.
+    test "forkless save omits a post-snapshot string reallocated by a no-op BITFIELD" {
+        r flushall
+        r select 0
+        r config set forkless-policy prefer-forkless
+        r config set rdb-key-save-delay 0
+        r debug populate 12000
+
+        r config set rdb-key-save-delay 1000000
+        r bgsave
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "forkless bgsave did not start"
+        }
+        assert_equal forkless [s rdb_current_bgsave_type]
+
+        wait_for_condition 100 20 {
+            [getInfoProperty [r info debug] forkless_dbentries_queued] > 0
+        } else {
+            fail "forkless feeder did not queue keys"
+        }
+        set queued [getInfoProperty [r info debug] forkless_dbentries_queued]
+        if {$queued >= 12000} {
+            fail "forkless feeder left DB 0 before the post-snapshot keys were created"
+        }
+
+        r select 1
+        r set k_clean value
+        r set k A
+        r bitfield k OVERFLOW FAIL INCRBY u8 0 256
+
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+        assert_equal ok [s rdb_last_bgsave_status]
+        assert_equal forkless [s rdb_last_bgsave_type]
+
+        assert_equal OK [r debug reload nosave]
+        r select 1
+        assert_equal 0 [r exists k_clean]
+        assert_equal 0 [r exists k]
+        r select 0
+        assert_equal 12000 [r dbsize]
+    } {} {needs:debug}
 }
 
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
